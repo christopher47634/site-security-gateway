@@ -1,0 +1,21 @@
+[Unit]
+Description=Multi-site HTTP security gateway
+After=network.target
+
+[Service]
+DynamicUser=yes
+ExecStart=/usr/local/bin/site-security-gateway -config /etc/site-security-gateway/sites.json
+Restart=on-failure
+RestartSec=2
+TimeoutStopSec=40
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+LimitNOFILE=65536
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

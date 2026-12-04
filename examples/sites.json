@@ -1,0 +1,21 @@
+{
+  "listen": "127.0.0.1:9080",
+  "admin": "127.0.0.1:9081",
+  "trusted_proxies": [],
+  "sites": [
+    {
+      "host": "research.example.test",
+      "origin": "http://127.0.0.1:9100",
+      "max_inflight": 64,
+      "site_rps": 200,
+      "site_burst": 100,
+      "client_rps": 10,
+      "client_burst": 30,
+      "max_clients": 4096,
+      "max_body_bytes": 1048576,
+      "sensitive_paths": ["/api/quotes", "/api/search", "/api/export"],
+      "sensitive_cost": 10,
+      "client_mode": "observe"
+    }
+  ]
+}

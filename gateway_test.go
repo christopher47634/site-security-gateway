@@ -1,0 +1,247 @@
+package main
+
+import (
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"net/netip"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+)
+
+func testSite(origin string) Site {
+	return Site{Host: "research.test", Origin: origin, Inflight: 8, SiteRate: 100, SiteBurst: 100, PeerRate: 1, PeerBurst: 4, Clients: 16, Body: 32, Sensitive: []string{"/api/search"}, Cost: 2, Mode: "enforce"}
+}
+func rig(t *testing.T, sites ...Site) *gateway {
+	t.Helper()
+	g, err := newGateway(Config{Sites: sites, Trusted: []string{"127.0.0.1/32"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return g
+}
+func call(g *gateway, host, path string) *httptest.ResponseRecorder {
+	r := httptest.NewRequest("GET", "http://"+host+path, nil)
+	w := httptest.NewRecorder()
+	g.ServeHTTP(w, r)
+	return w
+}
+func TestPolicyIsolation(t *testing.T) {
+	origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { fmt.Fprint(w, "quotes") }))
+	defer origin.Close()
+	first := testSite(origin.URL)
+	second := first
+	second.Host = "studio.test"
+	g := rig(t, first, second)
+	for _, want := range []int{200, 200, 429} {
+		w := call(g, first.Host, "/api/search/page")
+		if w.Code != want {
+			t.Fatalf("got %d want %d", w.Code, want)
+		}
+	}
+	if w := call(g, second.Host, "/api/search"); w.Body.String() != "quotes" {
+		t.Fatal(w)
+	}
+	if w := call(g, "unknown.test", "/"); w.Code != 421 {
+		t.Fatal(w)
+	}
+}
+func TestLimitsAndObserve(t *testing.T) {
+	o := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}))
+	defer o.Close()
+	s := testSite(o.URL)
+	s.Mode = "observe"
+	s.SiteRate = 1
+	s.SiteBurst = 3
+	g := rig(t, s)
+	for _, want := range []int{200, 200, 200, 503} {
+		if w := call(g, s.Host, "/api/search"); w.Code != want {
+			t.Fatal(w)
+		}
+	}
+	if g.hosts[s.Host].observed.Load() != 1 {
+		t.Fatal("missing observation")
+	}
+}
+func TestConcurrentSlowOrigin(t *testing.T) {
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	o := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { close(entered); <-release }))
+	defer o.Close()
+	s := testSite(o.URL)
+	s.Inflight = 1
+	s.SiteBurst = 1024
+	s.PeerBurst = 1024
+	g := rig(t, s)
+	first := make(chan int, 1)
+	go func() { first <- call(g, s.Host, "/").Code }()
+	defer func() {
+		close(release)
+		if <-first != 200 {
+			t.Error("admitted request failed")
+		}
+	}()
+	select {
+	case <-entered:
+	case <-time.After(3 * time.Second):
+		t.Fatal("origin not reached")
+	}
+	var wg sync.WaitGroup
+	for range 256 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if w := call(g, s.Host, "/"); w.Code != 503 {
+				t.Errorf("got %d", w.Code)
+			}
+		}()
+	}
+	wg.Wait()
+	if n := g.hosts[s.Host].forwarded.Load(); n != 1 {
+		t.Fatal(n)
+	}
+}
+func TestBoundedClientsAndRefill(t *testing.T) {
+	s := testSite("http://localhost")
+	s.Clients = 1
+	g := rig(t, s)
+	l := &g.hosts[s.Host].limits
+	for _, ip := range []string{"2001:db8::1", "2001:db8::2"} {
+		if got := l.admit(&s, netip.MustParseAddr(ip), 2); got != allow {
+			t.Fatal(got)
+		}
+	}
+	if got := l.admit(&s, netip.MustParseAddr("2001:db8::3"), 1); got != clientBusy {
+		t.Fatal(got)
+	}
+	other := netip.MustParseAddr("192.0.2.2")
+	if got := l.admit(&s, other, 1); got != tableFull {
+		t.Fatal(got)
+	}
+	l.order.Back().Value.(*client).budget.last = time.Now().Add(-time.Minute)
+	if got := l.admit(&s, other, 1); got != allow || len(l.peers) != 1 {
+		t.Fatal(got)
+	}
+	now := time.Now()
+	b := bucket{}
+	if !b.take(now, 2, 2, 2) || b.take(now, 2, 2, 1) || !b.take(now.Add(time.Second/2), 2, 2, 1) {
+		t.Fatal("bad refill")
+	}
+}
+func TestForwardingBoundary(t *testing.T) {
+	o := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprintf(w, "%s|%s|%s", r.Header.Get("X-Real-IP"), r.Header.Get("X-Forwarded-For"), r.Header.Get("Forwarded"))
+	}))
+	defer o.Close()
+	g := rig(t, testSite(o.URL))
+	edge := httptest.NewServer(g)
+	defer edge.Close()
+	req, _ := http.NewRequest("GET", edge.URL, nil)
+	req.Host = "research.test"
+	req.Header.Set("X-Real-IP", "192.0.2.12")
+	req.Header.Set("X-Forwarded-For", "bogus")
+	req.Header.Set("Forwarded", "bogus")
+	res, err := edge.Client().Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer res.Body.Close()
+	b, _ := io.ReadAll(res.Body)
+	if string(b) != "192.0.2.12|192.0.2.12|" {
+		t.Fatal(string(b))
+	}
+	req.Header.Add("X-Real-IP", "192.0.2.13")
+	res, err = edge.Client().Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	res.Body.Close()
+	if res.StatusCode != 400 {
+		t.Fatal(res.Status)
+	}
+	req.RemoteAddr = "192.0.2.30:80"
+	req.Header.Set("X-Real-IP", "192.0.2.12")
+	w := httptest.NewRecorder()
+	g.ServeHTTP(w, req)
+	if !strings.HasPrefix(w.Body.String(), "192.0.2.30|192.0.2.30|") {
+		t.Fatal(w.Body.String())
+	}
+}
+func TestRejectBeforeOrigin(t *testing.T) {
+	s := testSite("http://127.0.0.1:1")
+	g := rig(t, s)
+	for _, tc := range []struct {
+		size int64
+		want int
+	}{{33, 413}, {-1, 411}} {
+		r := httptest.NewRequest("POST", "http://research.test/upload", strings.NewReader("data"))
+		r.ContentLength = tc.size
+		w := httptest.NewRecorder()
+		g.ServeHTTP(w, r)
+		if w.Code != tc.want {
+			t.Fatal(w)
+		}
+	}
+	if w := call(g, s.Host, "/"); w.Code != 502 {
+		t.Fatal(w)
+	}
+	if g.hosts[s.Host].failed.Load() != 1 {
+		t.Fatal("missing origin error")
+	}
+}
+
+func TestThrottledClientPreservesSiteBudget(t *testing.T) {
+	s := testSite("http://localhost")
+	s.SiteBurst = 2
+	s.SiteRate = 1
+	s.PeerBurst = 1
+	s.Cost = 1
+	l := &rig(t, s).hosts[s.Host].limits
+	a := netip.MustParseAddr("192.0.2.1")
+	b := netip.MustParseAddr("192.0.2.2")
+	if l.admit(&s, a, 1) != allow || l.admit(&s, a, 1) != clientBusy || l.admit(&s, b, 1) != allow {
+		t.Fatal("a rejected client used the shared site budget")
+	}
+}
+
+// A bounded local benchmark. Both hops use loopback and the response is checked.
+func BenchmarkLocalProxy(b *testing.B) {
+	origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { io.WriteString(w, "ok") }))
+	defer origin.Close()
+	s := testSite(origin.URL)
+	s.Inflight = 256
+	s.SiteBurst = b.N + 1
+	s.PeerBurst = b.N + 1
+	g, err := newGateway(Config{Sites: []Site{s}})
+	if err != nil {
+		b.Fatal(err)
+	}
+	edge := httptest.NewServer(g)
+	defer edge.Close()
+	b.SetParallelism(4)
+	b.ResetTimer()
+	b.RunParallel(func(pb *testing.PB) {
+		for pb.Next() {
+			req, err := http.NewRequest("GET", edge.URL+"/quote", nil)
+			if err != nil {
+				b.Error(err)
+				return
+			}
+			req.Host = s.Host
+			res, err := edge.Client().Do(req)
+			if err != nil {
+				b.Error(err)
+				return
+			}
+			body, err := io.ReadAll(res.Body)
+			res.Body.Close()
+			if err != nil || res.StatusCode != 200 || string(body) != "ok" {
+				b.Errorf("bad response: %d %q %v", res.StatusCode, body, err)
+				return
+			}
+		}
+	})
+}
