@@ -1,0 +1,31 @@
+{
+  "listen": "127.0.0.1:9180",
+  "admin": "127.0.0.1:9181",
+  "trusted_proxies": [],
+  "sites": [
+    {
+      "host": "market.example.test",
+      "max_inflight": 64,
+      "site_rps": 200,
+      "site_burst": 100,
+      "client_rps": 10,
+      "client_burst": 30,
+      "max_clients": 4096,
+      "max_body_bytes": 1048576,
+      "sensitive_paths": [
+        "/api/quotes"
+      ],
+      "sensitive_cost": 10,
+      "client_mode": "enforce",
+      "allowed_methods": [
+        "GET",
+        "HEAD"
+      ],
+      "client_long_quota": {
+        "capacity": 600,
+        "refill_seconds": 3600
+      }
+    }
+  ],
+  "max_connections": 256
+}

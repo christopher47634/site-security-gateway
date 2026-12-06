@@ -1,4 +1,4 @@
-package main
+package guard
 
 import (
 	"container/list"
@@ -13,11 +13,11 @@ type bucket struct {
 	last   time.Time
 }
 
-func (b *bucket) take(now time.Time, rate, burst, cost int) bool {
+func (b *bucket) take(now time.Time, rate float64, burst, cost int) bool {
 	if b.last.IsZero() {
 		b.tokens = float64(burst)
 	} else if now.After(b.last) {
-		b.tokens = min(float64(burst), b.tokens+now.Sub(b.last).Seconds()*float64(rate))
+		b.tokens = min(float64(burst), b.tokens+now.Sub(b.last).Seconds()*rate)
 	}
 	b.last = now
 	if b.tokens < float64(cost) {
@@ -30,6 +30,7 @@ func (b *bucket) take(now time.Time, rate, burst, cost int) bool {
 type client struct {
 	key    netip.Addr
 	budget bucket
+	long   bucket
 }
 type limiter struct {
 	mu    sync.Mutex
@@ -43,6 +44,7 @@ const (
 	allow decision = iota
 	siteBusy
 	clientBusy
+	longBusy
 	tableFull
 )
 
@@ -61,7 +63,8 @@ func (l *limiter) admit(s *Site, ip netip.Addr, cost int) decision {
 			oldest := l.order.Back()
 			prev := oldest.Value.(*client)
 			// Reclaim only after enough idle time for a full refill.
-			if now.Sub(prev.budget.last).Seconds()*float64(s.PeerRate) < float64(s.PeerBurst) {
+			idle := now.Sub(prev.budget.last).Seconds()
+			if idle*float64(s.PeerRate) < float64(s.PeerBurst) || (s.LongQuota != nil && idle < float64(s.LongQuota.RefillSeconds)) {
 				return tableFull
 			}
 			delete(l.peers, prev.key)
@@ -73,13 +76,17 @@ func (l *limiter) admit(s *Site, ip netip.Addr, cost int) decision {
 		l.order.MoveToFront(entry)
 	}
 	result := allow
-	if !entry.Value.(*client).budget.take(now, s.PeerRate, s.PeerBurst, cost) {
+	c := entry.Value.(*client)
+	if !c.budget.take(now, float64(s.PeerRate), s.PeerBurst, cost) {
 		result = clientBusy
-		if s.Mode == "enforce" {
-			return result
-		}
+	} else if q := s.LongQuota; q != nil && !c.long.take(now, float64(q.Capacity)/float64(q.RefillSeconds), q.Capacity, cost) {
+		c.budget.tokens += float64(cost)
+		result = longBusy
 	}
-	if !l.site.take(now, s.SiteRate, s.SiteBurst, 1) {
+	if result != allow && s.Mode == "enforce" {
+		return result
+	}
+	if !l.site.take(now, float64(s.SiteRate), s.SiteBurst, 1) {
 		return siteBusy
 	}
 	return result

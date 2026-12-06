@@ -1,4 +1,4 @@
-package main
+package guard
 
 import (
 	"encoding/json"
@@ -13,14 +13,28 @@ import (
 	"strings"
 )
 
+type TLSFiles struct {
+	Cert string `json:"cert_file"`
+	Key  string `json:"key_file"`
+}
+
 type Config struct {
-	Listen  string   `json:"listen"`
-	Admin   string   `json:"admin"`
-	Trusted []string `json:"trusted_proxies"`
-	Sites   []Site   `json:"sites"`
+	TLS            *TLSFiles `json:"tls,omitempty"`
+	MaxConnections int       `json:"max_connections,omitempty"`
+	Listen         string    `json:"listen"`
+	Admin          string    `json:"admin"`
+	Trusted        []string  `json:"trusted_proxies"`
+	Sites          []Site    `json:"sites"`
+}
+
+type Quota struct {
+	Capacity      int `json:"capacity"`
+	RefillSeconds int `json:"refill_seconds"`
 }
 
 type Site struct {
+	LongQuota *Quota   `json:"client_long_quota,omitempty"`
+	Methods   []string `json:"allowed_methods,omitempty"`
 	Host      string   `json:"host"`
 	Origin    string   `json:"origin"`
 	Inflight  int      `json:"max_inflight"`
@@ -35,7 +49,7 @@ type Site struct {
 	Mode      string   `json:"client_mode"`
 }
 
-func readConfig(file string) (Config, error) {
+func ReadConfig(file string) (Config, error) {
 	var c Config
 	f, err := os.Open(file)
 	if err != nil {
@@ -53,12 +67,15 @@ func readConfig(file string) (Config, error) {
 	return c, nil
 }
 
-func (s Site) validate() (*url.URL, error) {
+func (s Site) validate(embedded bool) (*url.URL, error) {
 	if s.Host == "" || strings.ToLower(s.Host) != s.Host || strings.ContainsAny(s.Host, " /:@?#*") {
 		return nil, errors.New("host must be a lowercase hostname")
 	}
 	u, err := url.Parse(s.Origin)
-	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Hostname() == "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" || (u.Path != "" && u.Path != "/") {
+	if embedded && s.Origin != "" {
+		return nil, errors.New("embedded site must omit origin")
+	}
+	if !embedded && (err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Hostname() == "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" || (u.Path != "" && u.Path != "/")) {
 		return nil, errors.New("origin must be an HTTP(S) origin without userinfo, path or query")
 	}
 	if s.Inflight < 1 || s.SiteRate < 1 || s.SiteBurst < 1 || s.PeerRate < 1 || s.PeerBurst < 1 || s.Clients < 1 || s.Body < 1 || s.Cost < 1 || s.Cost > s.PeerBurst {
@@ -66,6 +83,16 @@ func (s Site) validate() (*url.URL, error) {
 	}
 	if s.Mode != "observe" && s.Mode != "enforce" {
 		return nil, errors.New("client_mode must be observe or enforce")
+	}
+	if q := s.LongQuota; q != nil && (q.Capacity < s.Cost || q.RefillSeconds < 1 || q.RefillSeconds > 31*24*3600) {
+		return nil, errors.New("long quota must cover the maximum request cost and refill in 1s..31d")
+	}
+	for _, method := range s.Methods {
+		switch method {
+		case "GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS":
+		default:
+			return nil, fmt.Errorf("unsupported allowed method %q", method)
+		}
 	}
 	for _, p := range s.Sensitive {
 		if !strings.HasPrefix(p, "/") || path.Clean(p) != p {

@@ -1,4 +1,4 @@
-package main
+package guard
 
 import (
 	"fmt"
@@ -17,7 +17,7 @@ func testSite(origin string) Site {
 }
 func rig(t *testing.T, sites ...Site) *gateway {
 	t.Helper()
-	g, err := newGateway(Config{Sites: sites, Trusted: []string{"127.0.0.1/32"}})
+	g, err := newGateway(Config{Sites: sites, Trusted: []string{"127.0.0.1/32"}}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -215,7 +215,7 @@ func BenchmarkLocalProxy(b *testing.B) {
 	s.Inflight = 256
 	s.SiteBurst = b.N + 1
 	s.PeerBurst = b.N + 1
-	g, err := newGateway(Config{Sites: []Site{s}})
+	g, err := newGateway(Config{Sites: []Site{s}}, nil)
 	if err != nil {
 		b.Fatal(err)
 	}
@@ -244,4 +244,78 @@ func BenchmarkLocalProxy(b *testing.B) {
 			}
 		}
 	})
+}
+
+func TestEmbeddedTrustBoundary(t *testing.T) {
+	site := testSite("")
+	site.Methods = []string{"GET"}
+	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		ip, ok := ClientIP(r.Context())
+		if !ok || ip.String() != "192.0.2.1" || r.Header.Get("X-Forwarded-For") != ip.String() || r.Header.Get("X-Forwarded-Port") != "" || r.Header.Get("Forwarded") != "" {
+			t.Error("inconsistent embedded client identity")
+		}
+		fmt.Fprint(w, "embedded")
+	})
+	g, err := newGateway(Config{Sites: []Site{site}}, map[string]http.Handler{site.Host: handler})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		method string
+		want   int
+	}{{"GET", 200}, {"POST", 405}} {
+		r := httptest.NewRequest(tc.method, "http://research.test/", nil)
+		r.Header.Set("X-Forwarded-Port", "1234")
+		r.Header.Set("X-Forwarded-For", "untrusted")
+		r.Header.Set("Forwarded", "untrusted")
+		w := httptest.NewRecorder()
+		g.ServeHTTP(w, r)
+		if w.Code != tc.want {
+			t.Fatal(w)
+		}
+	}
+}
+func TestEmbeddedConfigFailsClosed(t *testing.T) {
+	h := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {})
+	for _, tc := range []struct {
+		s    Site
+		apps map[string]http.Handler
+	}{
+		{testSite(""), nil}, {testSite("http://localhost"), map[string]http.Handler{"research.test": h}}, {testSite("http://localhost"), map[string]http.Handler{"other.test": h}},
+		{testSite(""), map[string]http.Handler{"research.test": nil}},
+	} {
+		if _, err := newGateway(Config{Sites: []Site{tc.s}}, tc.apps); err == nil {
+			t.Fatal("expected startup rejection")
+		}
+	}
+}
+func TestSustainedClientQuota(t *testing.T) {
+	s := testSite("")
+	s.PeerBurst = 50
+	s.LongQuota = &Quota{Capacity: 4, RefillSeconds: 3600}
+	s.Clients = 1
+	app := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {})
+	g, err := newGateway(Config{Sites: []Site{s}}, map[string]http.Handler{s.Host: app})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []int{200, 200, 429} {
+		w := call(g, s.Host, "/api/search")
+		if w.Code != want {
+			t.Fatal(w)
+		}
+		if want == 429 && w.Header().Get("Retry-After") != "1800" {
+			t.Fatal(w.Header())
+		}
+	}
+	l := &g.hosts[s.Host].limits
+	prev := l.order.Back().Value.(*client)
+	prev.budget.last = time.Now().Add(-time.Minute)
+	if l.admit(&s, netip.MustParseAddr("192.0.2.22"), 1) != tableFull {
+		t.Fatal("long quota evicted early")
+	}
+	prev.long.last = time.Now().Add(-time.Hour)
+	if w := call(g, s.Host, "/api/search"); w.Code != 200 {
+		t.Fatal(w)
+	}
 }

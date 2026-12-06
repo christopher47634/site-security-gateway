@@ -1,6 +1,18 @@
 # Site Security Gateway
 
-给多个网站共用的 HTTP 入口。每个域名映射到固定源站，并独立配置请求速率、并发预算和敏感接口。示例按行情工作台设计，搜索、行情明细和导出各消耗 10 个令牌，普通页面消耗 1 个。Go 1.26+，运行时仅依赖标准库。
+给多个网站共用的 HTTP 入口。每个域名映射到固定源站，并独立配置请求速率、并发预算和敏感接口。示例按行情工作台设计，搜索、行情明细和导出各消耗 10 个令牌，普通页面消耗 1 个。Go 1.26+。构建后可直接运行单个二进制。
+
+## 在新项目中使用
+
+已有网站可以把网关部署在源站前。新建 Go 服务可以直接注册业务处理器，TLS、连接预算、身份头重建和限流均在进程内执行。生成的示例只有一个业务监听端口，管理端口单独绑定回环。
+
+```sh
+./scripts/new-project.sh ../market-data-service example.com/market-data-service
+cd ../market-data-service
+go test -mod=vendor -race ./...
+```
+
+脚本在 Linux 上使用 Go、realpath 和本地基座源码生成新模块，收录运行需要的依赖。重复执行时使用新的目录名。项目内 README 说明如何注入服务端密钥并访问样本行情。直接集成已有 Go 处理器时，调用 `guard.Run(ctx, config, map[string]http.Handler{host: handler})`。注册的域名必须有策略且省略 origin；缺失路由和同时配置两种回源方式都会导致启动失败。
 
 ## 本地运行
 
@@ -52,13 +64,27 @@ curl -fsS http://127.0.0.1:9081/metrics
 
 ## 部署范围
 
-- TLS、带宽型 DDoS 清洗、连接总量限制放在公网入口。静态素材可在 CDN 缓存，带权限的行情和导出要遵守应用的私有缓存策略。
+- TLS 可由公网入口终止，也可在顶层配置 `tls.cert_file` 和 `tls.key_file` 启用原生 HTTPS（最低 TLS 1.2）。证书文件变更后滚动重启。公网大流量清洗仍需上游网络提供。静态素材可在 CDN 缓存，带权限的行情和导出要遵守应用的私有缓存策略。
 - 每个实例独立计数，重启会清空令牌状态。多副本总预算按副本数拆分；需要跨区域严格账号配额的业务，应在鉴权层共享计数。
 - 适用短时 HTTP 页面和 API。请求头超时 5 秒、回源响应头超时 15 秒、回源请求总时限 30 秒。WebSocket、长直播流、分块上传应分流到专用入口。
 - Linux 部署可将二进制放在 `/usr/local/bin/site-security-gateway`，配置放在 `/etc/site-security-gateway/sites.json`，并由 `deploy/site-security-gateway.service` 以动态非特权用户启动。配置须允许服务用户读取。管理端口保持回环监听。
+
+## 容量与采集策略
+
+| 配置项 | 作用 |
+| --- | --- |
+| 顶层 `max_connections` | 每进程已接收的业务连接上限，默认 1024；连接已满时新连接在监听队列等待。管理端单独限制为 32。 |
+| 站点 `allowed_methods` | 显式限制业务方法，越界返回 405。省略后兼容原有业务方法；CONNECT、TRACE 和协议升级单独拦截。 |
+| 站点 `client_long_quota` | 可选令牌桶，与短时速率同时生效。`capacity` 为容量，`refill_seconds` 为从空补满所需秒数。所有请求按路径成本扣减，用于限制持续高频读取。 |
+
+客户端额度按网络地址归集。共享出口可能产生误限；不同出口、不同进程分别计数。冷启动会恢复满额。大响应、HTTP/2 多路复用和真实数据库开销应纳入上线容量测试。嵌入式业务应响应请求上下文的取消信号，自行关闭占用的数据库或外部请求。动态查看误限及过载使用本地管理端的观测指标。
+
+设计参考了 Envoy 对连接数和请求速率的分层控制，入口连接限制直接复用 Go 的 netutil.LimitListener。需要自动签发和续期证书时，可使用 Caddy 作为 HTTPS 前置代理。 [Envoy 连接限制](https://github.com/envoyproxy/envoy/blob/main/docs/root/configuration/listeners/network_filters/connection_limit_filter.rst) · [Go netutil](https://github.com/golang/net/blob/master/netutil/listen.go) · [Caddy](https://github.com/caddyserver/caddy)
 
 ## 验证
 
 `go test -race ./...` 覆盖域名隔离、地址转发、限流与观察行为、客户端表上限、IPv6、请求体处理和慢源站过载。并发测试固定一个占满的回源槽位，再提交 256 个并发请求，断言源站只收到首个请求。
 
-`go test -run '^$' -bench '^BenchmarkLocalProxy$' -benchtime=10000x -cpu=4` 在本地启动网关和测试源站，以 16 个并发客户端执行 10,000 次短响应请求，逐次校验状态码和内容。该数字适用于同机回环小响应，实际站点需使用自己的容量测试结果。
+`go test ./guard -run '^$' -bench '^BenchmarkLocalProxy$' -benchtime=10000x -cpu=4` 在本地启动网关和测试源站，以 16 个并发客户端执行 10,000 次短响应请求，逐次校验状态码和内容。该数字适用于同机回环小响应，实际站点需使用自己的容量测试结果。
+
+生成项目包含实际监听端口的 HTTPS 集成测试。测试使用受信的本地测试证书，验证连接配额、认证、方法限制、限流回退时间、指标和进程排空。
