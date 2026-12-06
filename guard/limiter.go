@@ -13,12 +13,15 @@ type bucket struct {
 	last   time.Time
 }
 
-func (b *bucket) take(now time.Time, rate float64, burst, cost int) bool {
+func (b bucket) available(now time.Time, rate float64, burst int) float64 {
 	if b.last.IsZero() {
-		b.tokens = float64(burst)
-	} else if now.After(b.last) {
-		b.tokens = min(float64(burst), b.tokens+now.Sub(b.last).Seconds()*rate)
+		return float64(burst)
 	}
+	return min(float64(burst), b.tokens+max(0.0, now.Sub(b.last).Seconds())*rate)
+}
+
+func (b *bucket) take(now time.Time, rate float64, burst, cost int) bool {
+	b.tokens = b.available(now, rate, burst)
 	b.last = now
 	if b.tokens < float64(cost) {
 		return false
@@ -33,6 +36,7 @@ type client struct {
 	long   bucket
 }
 type limiter struct {
+	slots chan struct{}
 	mu    sync.Mutex
 	site  bucket
 	peers map[netip.Addr]*list.Element
@@ -58,36 +62,55 @@ func (l *limiter) admit(s *Site, ip netip.Addr, cost int) decision {
 		ip = netip.PrefixFrom(ip, 64).Masked().Addr()
 	}
 	entry := l.peers[ip]
-	if entry == nil {
-		if len(l.peers) >= s.Clients {
-			oldest := l.order.Back()
-			prev := oldest.Value.(*client)
-			// Reclaim only after enough idle time for a full refill.
-			idle := now.Sub(prev.budget.last).Seconds()
-			if idle*float64(s.PeerRate) < float64(s.PeerBurst) || (s.LongQuota != nil && idle < float64(s.LongQuota.RefillSeconds)) {
-				return tableFull
-			}
-			delete(l.peers, prev.key)
-			l.order.Remove(oldest)
+	candidate := client{key: ip}
+	if entry != nil {
+		candidate = *entry.Value.(*client)
+	} else if len(l.peers) >= s.Clients {
+		oldest := l.order.Back().Value.(*client)
+		if oldest.budget.available(now, float64(s.PeerRate), s.PeerBurst) < float64(s.PeerBurst) {
+			return tableFull
 		}
-		entry = l.order.PushFront(&client{key: ip})
-		l.peers[ip] = entry
-	} else {
-		l.order.MoveToFront(entry)
+		if q := s.LongQuota; q != nil && oldest.long.available(now, q.rate(), q.Capacity) < float64(q.Capacity) {
+			return tableFull
+		}
 	}
+
+	// Evaluate both client buckets on a copy. Only commit their charges when
+	// site capacity is available and both client policies would admit the request.
 	result := allow
-	c := entry.Value.(*client)
-	if !c.budget.take(now, float64(s.PeerRate), s.PeerBurst, cost) {
+	if !candidate.budget.take(now, float64(s.PeerRate), s.PeerBurst, cost) {
 		result = clientBusy
-	} else if q := s.LongQuota; q != nil && !c.long.take(now, float64(q.Capacity)/float64(q.RefillSeconds), q.Capacity, cost) {
-		c.budget.tokens += float64(cost)
+	} else if q := s.LongQuota; q != nil && !candidate.long.take(now, q.rate(), q.Capacity, cost) {
 		result = longBusy
 	}
 	if result != allow && s.Mode == "enforce" {
 		return result
 	}
-	if !l.site.take(now, float64(s.SiteRate), s.SiteBurst, 1) {
+	siteBudget := l.site
+	if !siteBudget.take(now, float64(s.SiteRate), s.SiteBurst, 1) {
 		return siteBusy
 	}
-	return result
+	// Reserve capacity before committing either budget. Only requests dispatched
+	// to the application hold a slot, including observed client rejections.
+	select {
+	case l.slots <- struct{}{}:
+	default:
+		return siteBusy
+	}
+	l.site = siteBudget
+	if result != allow {
+		return result
+	}
+	if entry != nil {
+		*entry.Value.(*client) = candidate
+		l.order.MoveToFront(entry)
+	} else {
+		if len(l.peers) >= s.Clients {
+			old := l.order.Back()
+			delete(l.peers, old.Value.(*client).key)
+			l.order.Remove(old)
+		}
+		l.peers[ip] = l.order.PushFront(&candidate)
+	}
+	return allow
 }

@@ -9,7 +9,6 @@ import (
 	"net/netip"
 	"net/url"
 	"os"
-	"path"
 	"strings"
 )
 
@@ -23,6 +22,7 @@ type Config struct {
 	MaxConnections int       `json:"max_connections,omitempty"`
 	Listen         string    `json:"listen"`
 	Admin          string    `json:"admin"`
+	ProxyOnly      bool      `json:"require_trusted_proxy,omitempty"`
 	Trusted        []string  `json:"trusted_proxies"`
 	Sites          []Site    `json:"sites"`
 }
@@ -31,6 +31,8 @@ type Quota struct {
 	Capacity      int `json:"capacity"`
 	RefillSeconds int `json:"refill_seconds"`
 }
+
+func (q Quota) rate() float64 { return float64(q.Capacity) / float64(q.RefillSeconds) }
 
 type Site struct {
 	LongQuota *Quota   `json:"client_long_quota,omitempty"`
@@ -95,31 +97,34 @@ func (s Site) validate(embedded bool) (*url.URL, error) {
 		}
 	}
 	for _, p := range s.Sensitive {
-		if !strings.HasPrefix(p, "/") || path.Clean(p) != p {
+		if clean, ok := policyPath(&url.URL{Path: p}); !ok || clean != p {
 			return nil, fmt.Errorf("invalid path prefix %q", p)
 		}
 	}
 	return u, nil
 }
 
-func peerIP(raddr, header string, trusted []netip.Prefix) (netip.Addr, bool) {
+func (g *gateway) clientIP(raddr, header string) (netip.Addr, int) {
 	host, _, err := net.SplitHostPort(raddr)
 	if err != nil {
-		return netip.Addr{}, false
+		return netip.Addr{}, 400
 	}
 	peer, err := netip.ParseAddr(host)
 	if err != nil {
-		return netip.Addr{}, false
+		return netip.Addr{}, 400
 	}
 	peer = peer.Unmap()
-	for _, p := range trusted {
+	for _, p := range g.trusted {
 		if p.Contains(peer) {
 			addr, err := netip.ParseAddr(header)
 			if err != nil || addr.Zone() != "" {
-				return netip.Addr{}, false
+				return netip.Addr{}, 400
 			}
-			return addr.Unmap(), true
+			return addr.Unmap(), 0
 		}
 	}
-	return peer, true
+	if g.proxyOnly {
+		return netip.Addr{}, 403
+	}
+	return peer, 0
 }

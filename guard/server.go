@@ -5,12 +5,30 @@ import (
 	"crypto/tls"
 	"errors"
 	"fmt"
-	"golang.org/x/net/netutil"
 	"log"
 	"net"
 	"net/http"
 	"time"
+
+	"golang.org/x/net/netutil"
 )
+
+// validateListeners prevents accidental cleartext exposure when binding a new address.
+func validateListeners(c Config) error {
+	adminHost, _, err := net.SplitHostPort(c.Admin)
+	if err != nil || !net.ParseIP(adminHost).IsLoopback() {
+		return errors.New("admin must bind to a loopback IP and port")
+	}
+	host, _, err := net.SplitHostPort(c.Listen)
+	if err != nil {
+		return fmt.Errorf("invalid listen address: %w", err)
+	}
+	ip := net.ParseIP(host)
+	if c.TLS == nil && !ip.IsLoopback() && !(c.ProxyOnly && ip.IsPrivate()) {
+		return errors.New("cleartext requires a loopback IP or a private IP with require_trusted_proxy; configure TLS for other addresses")
+	}
+	return nil
+}
 
 // Run serves registered handlers in-process and proxies the remaining configured sites.
 // Cancellation drains in-flight requests before returning.
@@ -19,12 +37,8 @@ func Run(ctx context.Context, c Config, apps map[string]http.Handler) error {
 	if err != nil {
 		return err
 	}
-	adminAddr, _, err := net.SplitHostPort(c.Admin)
-	if err != nil || !net.ParseIP(adminAddr).IsLoopback() {
-		return errors.New("admin must bind to a loopback IP and port")
-	}
-	if c.Listen == "" {
-		return errors.New("listen is required")
+	if err := validateListeners(c); err != nil {
+		return err
 	}
 	limit := c.MaxConnections
 	if limit == 0 {

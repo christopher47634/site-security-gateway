@@ -9,7 +9,7 @@ export GOWORK=off
 cp "$src/starter/main.go" "$src/starter/main_test.go" "$src/starter/integration_test.go" "$src/starter/sites.json" "$src/starter/README.md" .
 go mod init "$2"
 go mod edit -go=1.26.0
-go mod edit -require=github.com/christopher47634/site-security-gateway@v0.2.0
+go mod edit -require=github.com/christopher47634/site-security-gateway@v0.2.1
 relative=$(realpath --relative-to=. "$src")
 go mod edit "-replace=github.com/christopher47634/site-security-gateway=./$relative"
 go mod tidy

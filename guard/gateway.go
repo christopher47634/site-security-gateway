@@ -17,29 +17,36 @@ import (
 	"strings"
 	"sync/atomic"
 	"time"
+	"unicode"
 )
 
 type siteHandler struct {
 	cfg                                        Site
-	slots                                      chan struct{}
 	limits                                     limiter
 	next                                       http.Handler
 	forwarded, limited, observed, busy, failed atomic.Uint64
 }
 type gateway struct {
-	hosts   map[string]*siteHandler
-	trusted []netip.Prefix
+	hosts     map[string]*siteHandler
+	trusted   []netip.Prefix
+	proxyOnly bool
 }
 
 func newGateway(c Config, apps map[string]http.Handler) (*gateway, error) {
 	if len(c.Sites) == 0 {
 		return nil, errors.New("at least one site required")
 	}
-	g := &gateway{hosts: make(map[string]*siteHandler)}
+	if c.ProxyOnly && len(c.Trusted) == 0 {
+		return nil, errors.New("require_trusted_proxy needs at least one trusted prefix")
+	}
+	g := &gateway{proxyOnly: c.ProxyOnly, hosts: make(map[string]*siteHandler)}
 	for _, cidr := range c.Trusted {
 		p, err := netip.ParsePrefix(cidr)
 		if err != nil {
 			return nil, err
+		}
+		if p.Bits() == 0 || p != p.Masked() || p.Addr().Is4In6() {
+			return nil, fmt.Errorf("expected an explicit canonical proxy network, got %q", cidr)
 		}
 		g.trusted = append(g.trusted, p)
 	}
@@ -55,7 +62,7 @@ func newGateway(c Config, apps map[string]http.Handler) (*gateway, error) {
 		if g.hosts[s.Host] != nil {
 			return nil, fmt.Errorf("duplicate site %q", s.Host)
 		}
-		h := &siteHandler{cfg: s, slots: make(chan struct{}, s.Inflight), limits: limiter{peers: make(map[netip.Addr]*list.Element)}}
+		h := &siteHandler{cfg: s, limits: limiter{slots: make(chan struct{}, s.Inflight), peers: make(map[netip.Addr]*list.Element)}}
 		if embedded {
 			h.next = app
 		} else {
@@ -101,6 +108,7 @@ func (h *siteHandler) makeProxy(u *url.URL) *httputil.ReverseProxy {
 	t.Proxy = nil
 	t.MaxConnsPerHost = h.cfg.Inflight
 	t.MaxIdleConnsPerHost = min(h.cfg.Inflight, 128)
+	t.MaxResponseHeaderBytes = 64 << 10
 	t.ResponseHeaderTimeout = 15 * time.Second
 	return &httputil.ReverseProxy{Transport: t, Rewrite: func(pr *httputil.ProxyRequest) {
 		pr.SetURL(u)
@@ -116,6 +124,36 @@ func reject(w http.ResponseWriter, code, waitSeconds int) {
 	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("Retry-After", strconv.Itoa(waitSeconds))
 	http.Error(w, http.StatusText(code), code)
+}
+
+// policyPath accepts one unambiguous path for the policy and the application.
+// A final slash is meaningful to the handler and equivalent for prefix budgets.
+func policyPath(u *url.URL) (string, bool) {
+	p := u.Path
+	if p == "" && u.Host != "" && u.Opaque == "" {
+		return "/", true
+	}
+	if !strings.HasPrefix(p, "/") || strings.ContainsRune(p, '\\') || strings.IndexFunc(p, unicode.IsControl) >= 0 {
+		return "", false
+	}
+	clean := path.Clean(p)
+	if p != clean && (clean == "/" || p != clean+"/") {
+		return "", false
+	}
+	if strings.Contains(strings.ToLower(u.RawPath), "%2f") {
+		return "", false
+	}
+	// A decoded percent followed by two hex digits can be interpreted again downstream.
+	for i := 0; i+2 < len(p); i++ {
+		if p[i] == '%' && isHexDigit(p[i+1]) && isHexDigit(p[i+2]) {
+			return "", false
+		}
+	}
+	return clean, true
+}
+
+func isHexDigit(c byte) bool {
+	return c >= '0' && c <= '9' || c >= 'a' && c <= 'f' || c >= 'A' && c <= 'F'
 }
 
 func (g *gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -150,17 +188,23 @@ func (g *gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if values := r.Header.Values("X-Real-IP"); len(values) == 1 {
 		header = values[0]
 	}
-	ip, ok := peerIP(r.RemoteAddr, header, g.trusted)
-	if !ok {
-		http.Error(w, "invalid client address", 400)
+	ip, status := g.clientIP(r.RemoteAddr, header)
+	if status != 0 {
+		http.Error(w, http.StatusText(status), status)
 		return
 	}
 	cost := 1
-	clean := path.Clean(r.URL.Path)
-	for _, p := range h.cfg.Sensitive {
-		if p == "/" || clean == p || strings.HasPrefix(clean, p+"/") {
-			cost = h.cfg.Cost
-			break
+	if len(h.cfg.Sensitive) > 0 {
+		clean, ok := policyPath(r.URL)
+		if !ok {
+			http.Error(w, "invalid request path", http.StatusBadRequest)
+			return
+		}
+		for _, p := range h.cfg.Sensitive {
+			if p == "/" || clean == p || strings.HasPrefix(clean, p+"/") {
+				cost = h.cfg.Cost
+				break
+			}
 		}
 	}
 	result := h.limits.admit(&h.cfg, ip, cost)
@@ -174,21 +218,14 @@ func (g *gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			h.limited.Add(1)
 			rate := float64(h.cfg.PeerRate)
 			if result == longBusy {
-				rate = float64(h.cfg.LongQuota.Capacity) / float64(h.cfg.LongQuota.RefillSeconds)
+				rate = h.cfg.LongQuota.rate()
 			}
 			reject(w, 429, max(1, int(math.Ceil(float64(cost)/rate))))
 			return
 		}
 		h.observed.Add(1)
 	}
-	select {
-	case h.slots <- struct{}{}:
-		defer func() { <-h.slots }()
-	default:
-		h.busy.Add(1)
-		reject(w, 503, 1)
-		return
-	}
+	defer func() { <-h.limits.slots }()
 	ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
 	defer cancel()
 	h.forwarded.Add(1)
@@ -200,7 +237,7 @@ func (g *gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 func (g *gateway) metrics(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "text/plain; version=0.0.4")
 	for site, h := range g.hosts {
-		for name, value := range map[string]uint64{"forwarded_total": h.forwarded.Load(), "client_limited_total": h.limited.Load(), "client_observed_total": h.observed.Load(), "overloaded_total": h.busy.Load(), "origin_errors_total": h.failed.Load(), "inflight": uint64(len(h.slots))} {
+		for name, value := range map[string]uint64{"forwarded_total": h.forwarded.Load(), "client_limited_total": h.limited.Load(), "client_observed_total": h.observed.Load(), "overloaded_total": h.busy.Load(), "origin_errors_total": h.failed.Load(), "inflight": uint64(len(h.limits.slots))} {
 			fmt.Fprintf(w, "gateway_%s{site=%s} %d\n", name, strconv.Quote(site), value)
 		}
 	}

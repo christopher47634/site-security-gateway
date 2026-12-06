@@ -104,25 +104,35 @@ func TestConcurrentSlowOrigin(t *testing.T) {
 		t.Fatal(n)
 	}
 }
+
+// Unit tests that only inspect accounting complete each admitted request immediately.
+func admitAndFinish(l *limiter, s *Site, ip netip.Addr, cost int) decision {
+	result := l.admit(s, ip, cost)
+	if result == allow || ((result == clientBusy || result == longBusy) && s.Mode == "observe") {
+		<-l.slots
+	}
+	return result
+}
+
 func TestBoundedClientsAndRefill(t *testing.T) {
 	s := testSite("http://localhost")
 	s.Clients = 1
 	g := rig(t, s)
 	l := &g.hosts[s.Host].limits
 	for _, ip := range []string{"2001:db8::1", "2001:db8::2"} {
-		if got := l.admit(&s, netip.MustParseAddr(ip), 2); got != allow {
+		if got := admitAndFinish(l, &s, netip.MustParseAddr(ip), 2); got != allow {
 			t.Fatal(got)
 		}
 	}
-	if got := l.admit(&s, netip.MustParseAddr("2001:db8::3"), 1); got != clientBusy {
+	if got := admitAndFinish(l, &s, netip.MustParseAddr("2001:db8::3"), 1); got != clientBusy {
 		t.Fatal(got)
 	}
 	other := netip.MustParseAddr("192.0.2.2")
-	if got := l.admit(&s, other, 1); got != tableFull {
+	if got := admitAndFinish(l, &s, other, 1); got != tableFull {
 		t.Fatal(got)
 	}
 	l.order.Back().Value.(*client).budget.last = time.Now().Add(-time.Minute)
-	if got := l.admit(&s, other, 1); got != allow || len(l.peers) != 1 {
+	if got := admitAndFinish(l, &s, other, 1); got != allow || len(l.peers) != 1 {
 		t.Fatal(got)
 	}
 	now := time.Now()
@@ -202,7 +212,7 @@ func TestThrottledClientPreservesSiteBudget(t *testing.T) {
 	l := &rig(t, s).hosts[s.Host].limits
 	a := netip.MustParseAddr("192.0.2.1")
 	b := netip.MustParseAddr("192.0.2.2")
-	if l.admit(&s, a, 1) != allow || l.admit(&s, a, 1) != clientBusy || l.admit(&s, b, 1) != allow {
+	if admitAndFinish(l, &s, a, 1) != allow || admitAndFinish(l, &s, a, 1) != clientBusy || admitAndFinish(l, &s, b, 1) != allow {
 		t.Fatal("a rejected client used the shared site budget")
 	}
 }
@@ -311,7 +321,7 @@ func TestSustainedClientQuota(t *testing.T) {
 	l := &g.hosts[s.Host].limits
 	prev := l.order.Back().Value.(*client)
 	prev.budget.last = time.Now().Add(-time.Minute)
-	if l.admit(&s, netip.MustParseAddr("192.0.2.22"), 1) != tableFull {
+	if admitAndFinish(l, &s, netip.MustParseAddr("192.0.2.22"), 1) != tableFull {
 		t.Fatal("long quota evicted early")
 	}
 	prev.long.last = time.Now().Add(-time.Hour)

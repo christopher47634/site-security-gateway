@@ -4,7 +4,7 @@
 
 ```sh
 go test -mod=vendor -race ./...
-go build -mod=vendor -trimpath -o market-service .
+go build -buildvcs=false -mod=vendor -trimpath -o market-service .
 export MARKET_API_KEY="$(openssl rand -hex 32)"
 ./market-service -config sites.json
 ```
